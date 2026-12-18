@@ -3,10 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Mapping
-from datetime import datetime, timedelta
 import json
-import random
-import string
 import sys
 from typing import Any, Callable, Union, cast
 from urllib import parse
@@ -17,37 +14,22 @@ import backoff
 
 from pyhilo.auth import AbstractAuth, _LegacyOAuthSessionAuth
 from pyhilo.const import (
-    ANDROID_CLIENT_ENDPOINT,
-    ANDROID_CLIENT_HEADERS,
-    ANDROID_CLIENT_HOSTNAME,
-    ANDROID_CLIENT_POST,
     API_AUTOMATION_ENDPOINT,
     API_CHALLENGE_ENDPOINT,
     API_EVENTS_ENDPOINT,
     API_GD_SERVICE_ENDPOINT,
     API_HOSTNAME,
     API_NOTIFICATIONS_ENDPOINT,
-    API_REGISTRATION_ENDPOINT,
-    API_REGISTRATION_HEADERS,
     AUTOMATION_CHALLENGE_ENDPOINT,
-    DEFAULT_STATE_FILE,
     DEFAULT_USER_AGENT,
-    FB_APP_ID,
-    FB_AUTH_VERSION,
-    FB_ID_LEN,
-    FB_INSTALL_ENDPOINT,
-    FB_INSTALL_HEADERS,
-    FB_INSTALL_HOSTNAME,
-    FB_SDK_VERSION,
     HILO_READING_TYPES,
     LOG,
     REQUEST_RETRY,
     SUBSCRIPTION_KEY,
 )
 from pyhilo.device import DeviceAttribute, HiloDevice, get_device_attributes
-from pyhilo.exceptions import InvalidCredentialsError, RequestError
+from pyhilo.exceptions import RequestError
 from pyhilo.signalr import SignalRHub, SignalRManager
-from pyhilo.util.state import AndroidDeviceDict, StateDict, get_state, set_state
 
 _TRACE_REDACTED_KEYS = frozenset(
     {"authorization", "ocp-apim-subscription-key", "accesstoken"}
@@ -81,13 +63,16 @@ class API:
         oauth_session: Any = None,
         request_retries: int = REQUEST_RETRY,
         log_traces: bool = False,
-        state_yaml: str = DEFAULT_STATE_FILE,
+        state_yaml: str | None = None,
     ) -> None:
         """Initialize"""
+        if state_yaml is not None:
+            LOG.warning(
+                "Passing state_yaml to pyhilo.API is deprecated and ignored; "
+                "pyhilo no longer keeps a state file"
+            )
         self._backoff_refresh_lock_api = asyncio.Lock()
         self._request_retries = request_retries
-        self._state_yaml: str = state_yaml
-        self.state: StateDict = {}
         self.async_request = self._wrap_request_method(self._request_retries)
         self.device_attributes = get_device_attributes()
         self.session: ClientSession = session
@@ -122,7 +107,7 @@ class API:
         oauth_session: Any = None,
         request_retries: int = REQUEST_RETRY,
         log_traces: bool = False,
-        state_yaml: str = DEFAULT_STATE_FILE,
+        state_yaml: str | None = None,
     ) -> API:
         """Get an authenticated API object.
         :param session: The ``aiohttp`` ``ClientSession`` session used for all HTTP requests
@@ -133,7 +118,7 @@ class API:
             ``OAuth2Session``, adapted internally.
         :param request_retries: The default number of request retries to use
         :type request_retries: ``int``
-        :param state_yaml: Path of the file where the API state (tokens, etc.) is saved.
+        :param state_yaml: Deprecated and ignored.
         :rtype: :meth:`pyhilo.api.API`
         """
         api = cls(
@@ -220,54 +205,6 @@ class API:
             ),
         )
 
-    async def _get_fid_state(self) -> bool:
-        """Looks up the cached state to define the firebase attributes
-        on the API instances.
-
-        :return: Whether or not we have cached firebase state
-        :rtype: bool
-        """
-        self.state = await get_state(self._state_yaml)
-        fb_state = self.state.get("firebase", {})
-        if fb_fid := fb_state.get("fid"):
-            self._fb_fid = fb_fid
-            self._fb_name = fb_state.get("name", None)
-            fb_token = fb_state.get("token", {})
-            self._fb_refresh_token = fb_token.get("refresh")
-            self._fb_auth_token = fb_token.get("access")
-            self._fb_expires_at = fb_token.get("expires_at")
-            return True
-        return False
-
-    async def _get_android_state(self) -> bool:
-        """Looks up the cached state to define the android device token
-        on the API instances.
-
-        :return: Whether or not we have cached android state
-        :rtype: bool
-        """
-        self.state = await get_state(self._state_yaml)
-        android_state = self.state.get("android", {})
-        if token := android_state.get("token"):
-            self._device_token = token
-            return True
-        return False
-
-    async def _get_device_token(self) -> None:
-        """Retrieves the android token if it's not cached."""
-        if not await self._get_android_state():
-            await self.android_register()
-
-    async def _get_fid(self) -> None:
-        """Retrieves the firebase state if it's not cached."""
-        if not await self._get_fid_state():
-            self._fb_id = "".join(
-                random.SystemRandom().choice(string.ascii_letters + string.digits)
-                for _ in range(FB_ID_LEN)
-            )
-            await self.fb_install(self._fb_id)
-            await self._get_fid_state()
-
     async def _async_request(
         self, method: str, endpoint: str, host: str = API_HOSTNAME, **kwargs: Any
     ) -> dict[str, Any]:
@@ -285,12 +222,6 @@ class API:
         kwargs.setdefault("headers", self.headers)
         access_token = await self.async_get_access_token()
 
-        if endpoint.startswith(API_REGISTRATION_ENDPOINT):
-            kwargs["headers"] = {**kwargs["headers"], **API_REGISTRATION_HEADERS}
-        if endpoint.startswith(FB_INSTALL_ENDPOINT):
-            kwargs["headers"] = {**kwargs["headers"], **FB_INSTALL_HEADERS}
-        if endpoint.startswith(ANDROID_CLIENT_ENDPOINT):
-            kwargs["headers"] = {**kwargs["headers"], **ANDROID_CLIENT_HEADERS}
         if host == API_HOSTNAME:
             kwargs["headers"]["authorization"] = f"Bearer {access_token}"
         kwargs["headers"]["Host"] = host
@@ -421,85 +352,10 @@ class API:
     async def _async_post_init(self) -> None:
         """Perform some post-init actions."""
         LOG.debug("SignalR _async_post_init running")
-        await self._get_fid()
-        await self._get_device_token()
 
         signalr_manager = SignalRManager(self.async_request)
         self.signalr_devices = signalr_manager.build_hub("/DeviceHub")
         self.signalr_challenges = signalr_manager.build_hub("/ChallengeHub")
-
-    async def fb_install(self, fb_id: str) -> None:
-        """Registers a Firebase installation and stores the authentication token state."""
-        LOG.debug("Posting firebase install")
-        body = {
-            "fid": fb_id,
-            "appId": FB_APP_ID,
-            "authVersion": FB_AUTH_VERSION,
-            "sdkVersion": FB_SDK_VERSION,
-        }
-        try:
-            resp = await self._async_request(
-                "post",
-                FB_INSTALL_ENDPOINT,
-                host=FB_INSTALL_HOSTNAME,
-                headers=FB_INSTALL_HEADERS,
-                json=body,
-            )
-        except ClientResponseError as err:
-            LOG.error("ClientResponseError: %s", err)
-            if err.status in (401, 403):
-                raise InvalidCredentialsError("Invalid credentials") from err
-            raise RequestError(err) from err
-        LOG.debug("FB Install data: %s", resp)
-        auth_token = resp.get("authToken", {})
-        LOG.debug("Calling set_state from fb_install")
-        await set_state(
-            self._state_yaml,
-            "firebase",
-            {
-                "fid": resp.get("fid", ""),
-                "name": resp.get("name", ""),
-                "token": {
-                    "access": auth_token.get("token"),
-                    "refresh": resp.get("refreshToken"),
-                    "expires_at": datetime.now()
-                    + timedelta(seconds=int(auth_token.get("expiresIn").strip("s"))),
-                },
-            },
-        )
-
-    async def android_register(self) -> None:
-        """Registers the device to GCM. This is required to establish a websocket"""
-        LOG.debug("Posting android register")
-        body: dict[str, Any] = ANDROID_CLIENT_POST
-        body["X-appid"] = self._fb_fid
-        body["X-Goog-Firebase-Installations-Auth"] = self._fb_auth_token
-        parsed_body: str = parse.urlencode(body, safe="*")
-        try:
-            resp = await self._async_request(
-                "post",
-                ANDROID_CLIENT_ENDPOINT,
-                host=ANDROID_CLIENT_HOSTNAME,
-                headers=ANDROID_CLIENT_HEADERS,
-                data=parsed_body,
-            )
-        except ClientResponseError as err:
-            LOG.error("ClientResponseError: %s", err)
-            if err.status in (401, 403):
-                raise InvalidCredentialsError("Invalid credentials") from err
-            raise RequestError(err) from err
-        LOG.debug("Android client register: %s", resp)
-        msg: str = resp.get("message", "")
-        if msg.startswith("Error="):
-            LOG.error("Android registration error: %s", msg)
-            raise RequestError
-        token = msg.split("=")[-1]
-        LOG.debug("Calling set_state android_register")
-        await set_state(
-            self._state_yaml,
-            "android",
-            cast(AndroidDeviceDict, {"token": token}),
-        )
 
     async def get_location_ids(self) -> tuple[int, str]:
         """Gets location id from an API call"""
