@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+from pathlib import Path
 import sys
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -168,3 +169,47 @@ async def test_trace_logs_redact_signalr_negotiate_token(
         await api._async_request("post", "/DeviceHub/negotiate")
 
     assert "hub-token" not in caplog.text
+
+
+async def test_async_create_makes_no_requests(mock_session: MagicMock) -> None:
+    auth = AsyncMock(spec=AbstractAuth)
+    auth.async_get_access_token.return_value = TOKEN
+
+    await API.async_create(session=mock_session, auth=auth)
+
+    mock_session.request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({}, id="default"),
+        pytest.param({"state_yaml": "hilo_state.yaml"}, id="deprecated_state_yaml"),
+    ],
+)
+async def test_async_create_writes_no_state_file(
+    mock_session: MagicMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    auth = AsyncMock(spec=AbstractAuth)
+    auth.async_get_access_token.return_value = TOKEN
+
+    await API.async_create(session=mock_session, auth=auth, **kwargs)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_deprecated_state_yaml_logs_warning(
+    mock_session: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        API(
+            session=mock_session,
+            auth=AsyncMock(spec=AbstractAuth),
+            state_yaml="hilo_state.yaml",
+        )
+
+    assert "state_yaml" in caplog.text
