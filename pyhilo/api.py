@@ -364,6 +364,14 @@ class API:
         req: list[dict[str, Any]] = await self.async_request("get", url)
         return (req[0]["id"], req[0]["locationHiloId"])
 
+    async def get_location_name(self) -> str | None:
+        """Return the name of the home, as set in the Hilo app."""
+        url = f"{API_AUTOMATION_ENDPOINT}/Locations"
+        req = await self.async_request("get", url)
+        # The same home as get_location_ids, which only uses the first one.
+        name: str | None = req[0]["name"]
+        return name
+
     async def get_rate_plan(self, location_id: int) -> str:
         """Return the current rate plan name of a location (e.g. "Flex", "D", "CH")."""
         url = f"{API_AUTOMATION_ENDPOINT}/Locations/{location_id}"
